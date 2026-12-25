@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """HandFont - 手写字体生成器"""
-import sys, os, json, shutil, struct, sqlite3, zlib
+import sys, os, json, shutil, struct, sqlite3, zlib, math
 from array import array
 # Qt 绑定: 优先 PySide6(Qt6, 只有 64 位); 32 位 Python / Win7 上装不了 PySide6,
 # 只能退到 PySide2(Qt5)。两者的类名一致, 只有极少数方法不同, 下面用 _evt_pos() 等兜住,
@@ -17,7 +17,7 @@ try:
         QComboBox, QTabWidget
     )
     from PySide6.QtGui import (
-        QPainter, QPen, QColor, QFont, QFontMetricsF, QPainterPath, QPainterPathStroker,
+        QPainter, QPen, QColor, QFont, QFontMetricsF, QPainterPath,
         QPixmap, QCursor, QPalette, QTransform, QIcon, QPolygonF
     )
     QT_BINDING = "PySide6"
@@ -33,7 +33,7 @@ except ImportError:              # 32 位 Python 3.8 之类的环境
         QComboBox, QTabWidget
     )
     from PySide2.QtGui import (
-        QPainter, QPen, QColor, QFont, QFontMetricsF, QPainterPath, QPainterPathStroker,
+        QPainter, QPen, QColor, QFont, QFontMetricsF, QPainterPath,
         QPixmap, QCursor, QPalette, QTransform, QIcon, QPolygonF
     )
     QT_BINDING = "PySide2"
@@ -280,9 +280,9 @@ GRID_LINE_WIDTH = 1.1                                # 内部参考线宽度(px)
 # 实测 1592 字: 10.0MB → 3.8MB, 墨迹差 0.8%。设为 0 可完全关闭抽稀(恢复原始体积)。
 SIMPLIFY_EPS = 2.0
 
-# 布尔并集后丢弃面积小于此值的轮廓 (单位: em 的千分之一, 同坐标)。
-# simplified() 会产生若干面积恰为 0 的退化碎屑, 必须清掉;
-# 真实笔画最小的是光标点一下的圆点, 面积也在 500 以上, 阈值 1 绝对安全。
+# 丢弃面积小于此值的轮廓 (单位: em 的千分之一, 同坐标)。
+# 逐点变宽描边后每笔只出一条闭合轮廓, 不再有布尔并集的退化碎屑;
+# 这里只兜底极短的退化笔迹 (光标点一下的圆点面积也在 500 以上)。
 UNION_MIN_AREA = 1.0
 
 # ---- 字形在字身中的纵向位置与行高 (导出 TTF 专用, 不影响画布) ----
@@ -410,6 +410,118 @@ def _simplify_poly(poly, eps):
             stack.append((bi, b))
     return [p for p, k in zip(poly, keep) if k]
 
+
+# 笔画两端圆帽的半圆细分段数 (与画布 RoundCap 对齐)
+CAP_STEPS = 5
+
+
+def _point_in_poly(pt, poly):
+    """射线法判断点是否在多边形内"""
+    x, y = pt
+    inside = False
+    n = len(poly)
+    for k in range(n):
+        x1, y1 = poly[k]
+        x2, y2 = poly[(k + 1) % n]
+        if (y1 > y) != (y2 > y):
+            if x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+                inside = not inside
+    return inside
+
+
+def _trim_lift_tail(stroke):
+    """剔除末尾抬笔离纸的回缩/压力骤降采样点。
+
+    手写板在笔尖离纸瞬间常产生 1~3 个点: 坐标往回弹、压力断崖下降。
+    这些点并不着墨, 若照画会把笔画端点拉短、拉细 (例如「木」横右端缺失)。
+    仅在「压力单步降幅超过一半」或「坐标回退且压力低于前段峰值 90%」时剔除,
+    不误伤正常回锋钩。
+    """
+    s = list(stroke)
+    while len(s) >= 4:
+        p_last, p_prev = s[-1][2], s[-2][2]
+        dx, dy = s[-1][0] - s[-2][0], s[-1][1] - s[-2][1]
+        px, py = s[-2][0] - s[-3][0], s[-2][1] - s[-3][1]
+        peak = max(q[2] for q in s[max(0, len(s) - 5):-1])
+        cliff = p_last < 0.5 * p_prev
+        retreat = (dx * px + dy * py < 0) and (p_last < 0.9 * peak)
+        if cliff or retreat:
+            s.pop()
+        else:
+            break
+    return s
+
+
+def _variable_stroke_contour(stroke, stroke_width, em, y_base):
+    """把一笔描成一条逐点变宽的闭合轮廓 (TTF 整数坐标, 顺时针)。
+
+    先剔除末尾抬笔回弹噪声, 再按每个采样点的压感直接定宽,
+    左右两侧各走一遍并补半圆端帽, 一笔只出一条干净轮廓;
+    多笔交叉处在 build_ttf 中做布尔并集并规范化绕向, 避免模拟加粗时重叠边缘自相交。
+    """
+    s = _smooth_stroke(_trim_lift_tail(stroke))
+    # 画布 y 向下、TTF y 向上, 故 1-y 翻转并按 y_base 平移到字身
+    pts = [(p[0] * em, (1.0 - p[1]) * em + y_base) for p in s]
+    rs = [stroke_width_em(p[2], stroke_width, em) * 0.5 for p in s]
+    # 去掉重合点, 免得切向出现零向量
+    clean = [(pts[0], rs[0])]
+    for pt, r in zip(pts[1:], rs[1:]):
+        if (pt[0] - clean[-1][0][0]) ** 2 + (pt[1] - clean[-1][0][1]) ** 2 > 1e-6:
+            clean.append((pt, r))
+    if len(clean) < 2:
+        return None
+    pts = [p for p, _ in clean]
+    rs = [r for _, r in clean]
+    n = len(pts)
+
+    # 中心差分求单位切向, 法向为切向逆时针转 90°: N = (-ty, tx)
+    normals = []
+    prev_t = (1.0, 0.0)
+    for i in range(n):
+        if i == 0:
+            dx, dy = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]
+        elif i == n - 1:
+            dx, dy = pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1]
+        else:
+            dx, dy = pts[i + 1][0] - pts[i - 1][0], pts[i + 1][1] - pts[i - 1][1]
+        d = math.hypot(dx, dy)
+        if d < 1e-9:
+            tx, ty = prev_t
+        else:
+            tx, ty = dx / d, dy / d
+            prev_t = (tx, ty)
+        normals.append((-ty, tx))
+
+    left = [(pts[i][0] + rs[i] * normals[i][0],
+             pts[i][1] + rs[i] * normals[i][1]) for i in range(n)]
+    right = [(pts[i][0] - rs[i] * normals[i][0],
+              pts[i][1] - rs[i] * normals[i][1]) for i in range(n)]
+
+    # 端点圆帽: 末端从 L 绕 +T 到 R, 起点从 R 绕 -T 到 L, 全程顺时针闭合
+    a_start = math.atan2(normals[0][1], normals[0][0])
+    a_end = math.atan2(normals[-1][1], normals[-1][0])
+    cap_end = [(pts[-1][0] + rs[-1] * math.cos(a_end - math.pi * k / CAP_STEPS),
+                pts[-1][1] + rs[-1] * math.sin(a_end - math.pi * k / CAP_STEPS))
+               for k in range(1, CAP_STEPS)]
+    cap_start = [(pts[0][0] + rs[0] * math.cos(a_start + math.pi - math.pi * k / CAP_STEPS),
+                  pts[0][1] + rs[0] * math.sin(a_start + math.pi - math.pi * k / CAP_STEPS))
+                 for k in range(1, CAP_STEPS)]
+
+    poly = left + cap_end + right[::-1] + cap_start
+    poly = _simplify_poly(poly, SIMPLIFY_EPS)
+    if len(poly) < 3:
+        return None
+    pts_i = [(int(round(x)), int(round(y))) for x, y in poly]
+    area = 0.5 * sum(pts_i[i][0] * pts_i[(i + 1) % len(pts_i)][1]
+                     - pts_i[(i + 1) % len(pts_i)][0] * pts_i[i][1]
+                     for i in range(len(pts_i)))
+    if abs(area) < UNION_MIN_AREA:
+        return None
+    if area > 0:                 # TrueType 外轮廓须顺时针 (y 向上时面积 < 0)
+        pts_i.reverse()
+    return pts_i
+
+
 PROJECT_FILE = os.path.join(_app_dir(), "handfont_project.json")
 PROJECT_DB = os.path.join(_app_dir(), "handfont_project.db")
 
@@ -462,7 +574,8 @@ def _unpack_strokes(blob):
 # 之后导出直接取用, 全量从 4 分钟降到约 3 秒。
 # TTF 坐标本来就是整数(em 单位), 用 int16 存是零损失: 取出来的就是最终写进字体的那些值。
 # 体积每字约 500 字节(zlib 后), 6887 字实测主库 17.9 MB -> 21.7 MB (增加约 21%)。
-OUTLINE_CACHE_VER = 1      # 改了描边/并集/抽稀算法就把这个加 1, 旧缓存自动失效重算
+# v2: 改为逐点变宽描边(一笔一条顺时针闭合轮廓), 不再分段 + simplified() 布尔并集
+OUTLINE_CACHE_VER = 3      # 改了描边/抽稀算法就把这个加 1, 旧缓存自动失效重算
 
 
 def _outline_key(stroke_width, em, latin=False):
@@ -1493,55 +1606,43 @@ def build_ttf(glyph_data, out_path, font_name="HandFont", font_version="1.0",
             n_cached += 1
         else:
             n_computed += 1
-            # 一个字的全部笔画先画进同一条路径, 再做布尔并集(simplified)。
-            # 原来 30~50 个互相重叠的封闭轮廓直接写进 TTF: 常规渲染靠 nonzero 填充看不出问题,
-            # 但 Word 的"模拟加粗"是对轮廓做几何膨胀, 埋在墨迹内部的重叠边缘一膨胀就自相交,
-            # 结果就是"有的笔画加粗了、有的没变、有的只有半截变粗"。并集成互不重叠的轮廓后,
-            # 任何一种加粗算法都只有一个外边界可走, 不会再漏。顺带点数 -45%, 文件更小。
-            glyph_path = QPainterPath()
-            glyph_path.setFillRule(Qt.FillRule.WindingFill)
+            # 逐点变宽描边 + 布尔并集 + 绕向规范化:
+            # 每笔按采样点压感直接定宽, 不分段取平均, 保留连续压感;
+            # 多笔交叉处做 WindingFill 并集, 消除重叠轮廓, 避免 Word 模拟加粗时
+            # 在交叉的重叠边缘自相交导致「加粗后撇反而变细」;
+            # 若最外层轮廓为逆时针则整体翻向, 使外轮廓顺时针以兼容 Word 打印驱动,
+            # 同时保持内外轮廓绕向相反, 避免「口」「田」「O」中间的洞被填实。
+            raw = []
             for s in strokes:
                 if len(s) < 2: continue
-                s = _smooth_stroke(s)   # 先去抖, 消除手写抖动造成的毛刺
-                n_pts = len(s)
-                # 分小段实现压感变宽; 段间重叠2点 + 圆头, 衔接处无豁口
-                seg_size = max(3, n_pts // 10)
-                for si in range(0, n_pts-1, seg_size):
-                    i1 = si
-                    i2 = min(si + seg_size + 2, n_pts - 1)
-                    if i1 >= i2: continue
-                    seg_pts = s[i1:i2+1]
-                    avg_p = sum(pt[2] for pt in seg_pts) / len(seg_pts)
-                    # 与画布预览共用同一公式(只把 em 换算成模板单位), 调滑块粗细所见即所得
-                    width = stroke_width_em(avg_p, stroke_width, EM)
-                    path = QPainterPath()
-                    path.moveTo(seg_pts[0][0]*EM, (1.0-seg_pts[0][1])*EM + y_base)
-                    for pt in seg_pts[1:]:
-                        path.lineTo(pt[0]*EM, (1.0-pt[1])*EM + y_base)
-                    stroker = QPainterPathStroker()
-                    stroker.setWidth(width)
-                    stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
-                    stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-                    glyph_path.addPath(stroker.createStroke(path))
-            # 并集, 再丢弃零面积的退化轮廓(simplified 会留下若干面积恰为 0 的碎屑)
-            merged = glyph_path.simplified()
-            contours = []
+                c = _variable_stroke_contour(s, stroke_width, EM, y_base)
+                if c: raw.append(c)
+            p_union = QPainterPath()
+            p_union.setFillRule(Qt.FillRule.WindingFill)
+            for c in raw:
+                p_union.moveTo(c[0][0], c[0][1])
+                for q in c[1:]: p_union.lineTo(q[0], q[1])
+                p_union.closeSubpath()
+            merged = p_union.simplified()
+            polys = []
             for poly in merged.toSubpathPolygons():
                 n = poly.count()
                 if n < 3: continue
-                area = 0.0
-                for k in range(n):
-                    a = poly[k]; b = poly[(k+1) % n]
-                    area += (b.x() - a.x()) * (b.y() + a.y())
-                if abs(area) / 2.0 < UNION_MIN_AREA:
-                    continue
-                # 先抽稀再写笔: 圆头圆弧和直线段上的密集点对视觉无贡献, 删掉可砍 2/3 体积
-                pts = _simplify_poly(
-                    [(poly[k].x(), poly[k].y()) for k in range(n)], SIMPLIFY_EPS)
-                if len(pts) < 3:
-                    continue
-                # 存整数: TTF 坐标本身就是整数, 这样缓存取回来和现算的结果一模一样
-                contours.append([(int(round(x)), int(round(y))) for x, y in pts])
+                pts = [(int(round(poly[k].x())), int(round(poly[k].y()))) for k in range(n)]
+                a = sum(pts[k][0] * pts[(k + 1) % n][1] - pts[(k + 1) % n][0] * pts[k][1]
+                        for k in range(n)) / 2.0
+                if abs(a) < 1.0: continue
+                polys.append((pts, a))
+            outer_areas = []
+            for i, (pts, a) in enumerate(polys):
+                depth = sum(1 for j, (q, _) in enumerate(polys)
+                            if i != j and _point_in_poly(pts[0], q)
+                            and not _point_in_poly(q[0], pts))
+                if depth == 0:
+                    outer_areas.append(a)
+            if outer_areas and sum(outer_areas) > 0:
+                polys = [(pts[::-1], -a) for pts, a in polys]
+            contours = [pts for pts, _ in polys]
             if outline_cache is not None:
                 pending_cache.append((ch, key, contours))
         pen = TTGlyphPen(None)
@@ -1674,7 +1775,7 @@ def big_button(text):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("HandFont - 手写字体生成器 v1.1")
+        self.setWindowTitle("HandFont - 手写字体生成器 v1.2")
         self.resize(900, 600)
         self.saved_data = {}
         self.adv_data = {}         # 自定义拉丁字宽 {字符: em}(画布拖虚线得到)
