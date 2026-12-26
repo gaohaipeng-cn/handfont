@@ -62,7 +62,10 @@ DROP_FILES = {
 }
 
 # Top-level packages pulled in but never imported by the app.
-DROP_PACKAGES = {"pathops"}
+# lxml is an optional fontTools acceleration backend (fontTools.misc.etree);
+# handfont.py only uses fontBuilder / ttGlyphPen / ttLib, so TTF export never
+# needs it. PyInstaller bundles it whenever lxml happens to be installed.
+DROP_PACKAGES = {"pathops", "lxml"}
 
 
 def _size(path):
